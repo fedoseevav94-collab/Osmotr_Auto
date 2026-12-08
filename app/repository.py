@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.constants import PROBLEM_SCORE_THRESHOLD, PhotoType, Scenario, SessionStatus
+from app.utils import normalize_plate
 from app.models import (
     BotUser,
     DamageControlCase,
@@ -218,7 +219,7 @@ class InspectionRepository:
         rows = list(await self.session.scalars(query))
         unique: dict[str, KnownVehiclePlate] = {}
         for row in rows:
-            unique.setdefault(row.plate_normalized, row)
+            unique.setdefault(normalize_plate(row.plate_normalized or ""), row)
         return list(unique.values())[:limit]
 
     async def latest_user_id_by_username(self, username: str) -> int | None:
@@ -266,13 +267,26 @@ class InspectionRepository:
         await self.session.flush()
         return user
 
-    async def delete_known_plates_not_in(self, source: str, keep: set[str]) -> int:
-        query = select(KnownVehiclePlate).where(KnownVehiclePlate.source == source)
+    async def delete_known_plates_not_in(self, keep: set[str]) -> int:
+        """Убрать из подсказок все номера, которых нет в новом списке, кроме введённых при осмотрах.
+
+        Сравниваем по нормализованному номеру: в старых базах номер мог быть записан
+        латиницей или с пробелами, и такие записи тоже должны уйти или схлопнуться.
+        """
         removed = 0
-        for known in list(await self.session.scalars(query)):
-            if known.plate_normalized not in keep:
+        seen: set[str] = set()
+        rows = list(await self.session.scalars(select(KnownVehiclePlate).order_by(KnownVehiclePlate.id)))
+        for known in rows:
+            normalized = normalize_plate(known.plate_normalized or "")
+            in_list = normalized in keep
+            is_manual = known.source == "inspection"
+            is_exact = known.plate_normalized == normalized
+            duplicate = normalized in seen
+            if (not in_list and not is_manual) or not is_exact or duplicate:
                 await self.session.delete(known)
                 removed += 1
+                continue
+            seen.add(normalized)
         await self.session.flush()
         return removed
 

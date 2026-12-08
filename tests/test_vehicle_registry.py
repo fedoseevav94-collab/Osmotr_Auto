@@ -61,3 +61,27 @@ async def test_import_replaces_previous_list_but_keeps_manual_plates(tmp_path: P
         values = set(await InspectionRepository(session).list_known_plate_values())
 
     assert values == {"Е308СК761", "С771СН761", "А001АА777"}
+
+
+@pytest.mark.asyncio
+async def test_import_removes_legacy_duplicates_and_old_sources(tmp_path: Path):
+    path = tmp_path / "cars.xlsx"
+    engine = make_engine("sqlite+aiosqlite:///:memory:")
+    maker = make_sessionmaker(engine)
+    await init_db(engine)
+
+    async with session_scope(maker) as session:
+        repo = InspectionRepository(session)
+        # старая запись латиницей и запись из файла с другим путём
+        await repo.upsert_known_plate("E258CA797", "E258CA797", source="/old/park_cars.xlsx")
+        await repo.upsert_known_plate("Е258СА797", "Е258СА797", source="/old/park_cars.xlsx")
+
+    _write(path, ["В258РВ172"])
+    async with session_scope(maker) as session:
+        repo = InspectionRepository(session)
+        await import_vehicle_registry(session, path)
+        values = await repo.list_known_plate_values()
+        found = await repo.search_known_plates_by_digits("258")
+
+    assert values == ["В258РВ172"]
+    assert [row.plate_normalized for row in found] == ["В258РВ172"]
