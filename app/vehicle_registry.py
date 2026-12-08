@@ -53,12 +53,18 @@ def read_vehicle_rows(path: Path) -> list[dict[str, str | None]]:
 
 
 async def import_vehicle_registry(session: AsyncSession, path: Path) -> int:
+    """Загрузить список парковых авто из Excel.
+
+    Номера, которые раньше пришли из этого же файла, но в новой версии списка их нет,
+    удаляются из подсказок. Номера, добавленные сотрудниками при осмотре, не трогаем.
+    """
     repo = InspectionRepository(session)
-    count = 0
-    for row in read_vehicle_rows(path):
+    rows = read_vehicle_rows(path)
+    for row in rows:
         await repo.upsert_known_plate(**row)
-        count += 1
-    return count
+    if rows:
+        await repo.delete_known_plates_not_in(str(path), {row["plate_normalized"] for row in rows})
+    return len(rows)
 
 
 async def plate_hint(session: AsyncSession, plate_normalized: str) -> PlateHint | None:

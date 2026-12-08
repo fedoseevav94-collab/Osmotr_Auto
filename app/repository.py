@@ -266,6 +266,16 @@ class InspectionRepository:
         await self.session.flush()
         return user
 
+    async def delete_known_plates_not_in(self, source: str, keep: set[str]) -> int:
+        query = select(KnownVehiclePlate).where(KnownVehiclePlate.source == source)
+        removed = 0
+        for known in list(await self.session.scalars(query)):
+            if known.plate_normalized not in keep:
+                await self.session.delete(known)
+                removed += 1
+        await self.session.flush()
+        return removed
+
     async def upsert_known_plate(
         self,
         plate_raw: str,
