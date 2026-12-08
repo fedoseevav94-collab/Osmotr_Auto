@@ -16,6 +16,9 @@ def make_inspection(scenario: Scenario = Scenario.RETURN) -> InspectionSession:
         tech_score=5,
         wrap_score=4,
         driver_has_remarks=False,
+        kit_jack=True,
+        kit_wrench=True,
+        kit_spare=True,
         photos=[
             InspectionPhoto(photo_type=PhotoType.PLATE.value, telegram_file_id="p", telegram_file_unique_id="pu"),
             InspectionPhoto(photo_type=PhotoType.DASHBOARD.value, telegram_file_id="d", telegram_file_unique_id="du"),
@@ -97,23 +100,51 @@ def test_issue_does_not_require_tire_check_without_campaign():
     assert "нужно фото резины" not in errors
 
 
-def test_return_requires_driver_remarks_answer():
+def test_return_no_longer_asks_driver_remarks():
     inspection = make_inspection()
     inspection.driver_has_remarks = None
-    errors = validate_completion(inspection)
-    assert "нужно указать, есть ли замечания у водителя" in errors
+    assert validate_completion(inspection) == []
 
 
-def test_driver_remarks_yes_requires_comment():
+def test_return_requires_kit():
     inspection = make_inspection()
-    inspection.driver_has_remarks = True
-    inspection.driver_remarks_comment = None
+    inspection.kit_spare = None
+    assert "нужно отметить комплект: домкрат, ключ, запаска" in validate_completion(inspection)
+
+
+def make_issue() -> InspectionSession:
+    inspection = make_inspection(Scenario.ISSUE)
+    inspection.lamps_ok = True
+    inspection.roof_light = "orange"
+    return inspection
+
+
+def test_complete_issue_passes():
+    assert validate_completion(make_issue()) == []
+
+
+def test_issue_requires_dashboard_lamps_kit_and_roof_light():
+    inspection = make_issue()
+    inspection.photos = [p for p in inspection.photos if p.photo_type != PhotoType.DASHBOARD.value]
+    inspection.lamps_ok = None
+    inspection.kit_jack = None
+    inspection.roof_light = None
     errors = validate_completion(inspection)
-    assert "нужно описание замечаний водителя" in errors
+    assert "для выдачи нужно фото приборной панели" in errors
+    assert "нужно отметить, горят ли все лампочки" in errors
+    assert "нужно отметить комплект: домкрат, ключ, запаска" in errors
+    assert "нужно отметить шашку на крыше" in errors
 
 
-def test_driver_remarks_already_is_accepted():
-    inspection = make_inspection()
-    inspection.driver_has_remarks = True
-    inspection.driver_remarks_comment = "Указал ранее"
-    assert "нужно описание замечаний водителя" not in validate_completion(inspection)
+def test_issue_lamps_not_ok_requires_what_is_broken():
+    inspection = make_issue()
+    inspection.lamps_ok = False
+    assert "нужно указать, какие лампочки не горят" in validate_completion(inspection)
+    inspection.lamps_issues = "поворотник"
+    assert validate_completion(inspection) == []
+
+
+def test_planned_inspection_does_not_require_checklist():
+    inspection = make_inspection(Scenario.PLANNED)
+    inspection.kit_jack = inspection.kit_wrench = inspection.kit_spare = None
+    assert validate_completion(inspection) == []

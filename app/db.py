@@ -44,6 +44,14 @@ async def init_db(engine: AsyncEngine) -> None:
                 "tire_comment": "TEXT",
                 "driver_has_remarks": "BOOLEAN",
                 "driver_remarks_comment": "TEXT",
+                "lamps_ok": "BOOLEAN",
+                "lamps_issues": "TEXT",
+                "kit_jack": "BOOLEAN",
+                "kit_wrench": "BOOLEAN",
+                "kit_spare": "BOOLEAN",
+                "roof_light": "VARCHAR(32)",
+                "kit_mismatch": "TEXT",
+                "issue_not_in_bot": "BOOLEAN",
             }
             for name, sql_type in columns.items():
                 if name not in existing_columns:

@@ -2,6 +2,10 @@ from __future__ import annotations
 
 from app.constants import (
     ALWAYS_SCORE_SCENARIO_FIELDS,
+    DASHBOARD_SCENARIOS,
+    KIT_ITEMS,
+    KIT_SCENARIOS,
+    ROOF_LIGHT_VALUES,
     PhotoType,
     SCORE_FIELD_TITLES,
     SCORE_FIELDS,
@@ -25,8 +29,11 @@ def validate_completion(inspection: InspectionSession) -> list[str]:
         errors.append("нельзя завершить осмотр без госномера")
     if not has_photo(inspection, PhotoType.PLATE):
         errors.append("нужно фото госномера")
-    if scenario in SURRENDER_SCENARIOS and not has_photo(inspection, PhotoType.DASHBOARD):
-        errors.append("для сдачи/пересадки нужно фото приборной панели")
+    if scenario in DASHBOARD_SCENARIOS and not has_photo(inspection, PhotoType.DASHBOARD):
+        if scenario in SURRENDER_SCENARIOS:
+            errors.append("для сдачи/пересадки нужно фото приборной панели")
+        else:
+            errors.append("для выдачи нужно фото приборной панели")
     if scenario == Scenario.TIRES:
         if inspection.tire_type not in TIRE_TYPES:
             errors.append("нужно выбрать тип резины")
@@ -55,11 +62,16 @@ def validate_completion(inspection: InspectionSession) -> list[str]:
         comment = getattr(inspection, f"{prefix}_comment")
         if score is not None and score < 4 and not comment:
             errors.append(f"нужен комментарий к оценке: {title}")
-    if scenario in SURRENDER_SCENARIOS:
-        if inspection.driver_has_remarks is None:
-            errors.append("нужно указать, есть ли замечания у водителя")
-        if inspection.driver_has_remarks and not inspection.driver_remarks_comment:
-            errors.append("нужно описание замечаний водителя")
+    if scenario in KIT_SCENARIOS:
+        if any(getattr(inspection, f"kit_{code}") is None for code, _ in KIT_ITEMS):
+            errors.append("нужно отметить комплект: домкрат, ключ, запаска")
+    if scenario == Scenario.ISSUE:
+        if inspection.lamps_ok is None:
+            errors.append("нужно отметить, горят ли все лампочки")
+        if inspection.lamps_ok is False and not inspection.lamps_issues:
+            errors.append("нужно указать, какие лампочки не горят")
+        if inspection.roof_light not in ROOF_LIGHT_VALUES:
+            errors.append("нужно отметить шашку на крыше")
     if scenario in TIRE_REQUIRED_SCENARIOS or inspection.tire_type is not None or inspection.tire_score is not None:
         if inspection.tire_type not in TIRE_TYPES:
             errors.append("нужно выбрать тип резины")

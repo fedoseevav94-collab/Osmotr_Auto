@@ -36,6 +36,26 @@ def test_previous_tire_check_is_reused_only_without_active_campaign():
     )
 
 
+def test_unchecked_car_is_not_asked_without_campaign():
+    assert not _should_ask_tire(
+        scenario=Scenario.ISSUE,
+        tire_score=None,
+        campaign_applies=False,
+        already_checked=False,
+        tire_required_for_new_plate=True,
+    )
+
+
+def test_tire_scenario_always_asks():
+    assert _should_ask_tire(
+        scenario=Scenario.TIRES,
+        tire_score=None,
+        campaign_applies=False,
+        already_checked=True,
+        tire_required_for_new_plate=False,
+    )
+
+
 def test_current_inspection_does_not_repeat_completed_tire_step():
     assert not _should_ask_tire(
         scenario=Scenario.RETURN,

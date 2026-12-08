@@ -2,7 +2,15 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
-from app.constants import STANDARD_SCENARIOS, Scenario, TIRE_TYPES
+from app.constants import (
+    KIT_ITEMS,
+    LAMP_ITEMS,
+    ROOF_LIGHT_ORANGE,
+    ROOF_LIGHT_REPLACING,
+    STANDARD_SCENARIOS,
+    TIRE_TYPES,
+    Scenario,
+)
 from app.utils import display_plate
 
 START_BUTTON = "🚗 Начать осмотр"
@@ -298,5 +306,53 @@ def charge_period_keyboard() -> InlineKeyboardMarkup:
             ],
             [InlineKeyboardButton(text="🗂️ За всё время", callback_data="charges:all")],
             [InlineKeyboardButton(text="✍️ Свой период", callback_data="charges:custom")],
+        ]
+    )
+
+
+def lamps_question_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Да, все горят", callback_data="lamps:yes")],
+            [InlineKeyboardButton(text="❌ Нет, что-то не горит", callback_data="lamps:no")],
+        ]
+    )
+
+
+def kit_question_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Да, всё на месте", callback_data="kit:yes")],
+            [InlineKeyboardButton(text="❌ Чего-то нет", callback_data="kit:no")],
+        ]
+    )
+
+
+def _toggle_rows(items, selected: list[str], prefix: str, per_row: int) -> list[list[InlineKeyboardButton]]:
+    buttons = [
+        InlineKeyboardButton(
+            text=f"✅ {title}" if code in selected else title,
+            callback_data=f"{prefix}_toggle:{code}",
+        )
+        for code, title in items
+    ]
+    rows = [buttons[index : index + per_row] for index in range(0, len(buttons), per_row)]
+    rows.append([InlineKeyboardButton(text="Готово", callback_data=f"{prefix}_done")])
+    return rows
+
+
+def lamps_select_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=_toggle_rows(LAMP_ITEMS, selected, "lamps", 2))
+
+
+def kit_select_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=_toggle_rows(KIT_ITEMS, selected, "kit", 3))
+
+
+def roof_light_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🟠 Оранжевая", callback_data=f"roof:{ROOF_LIGHT_ORANGE}")],
+            [InlineKeyboardButton(text="🟡 Жёлтая / нет — меняю", callback_data=f"roof:{ROOF_LIGHT_REPLACING}")],
         ]
     )

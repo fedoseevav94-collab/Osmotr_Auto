@@ -42,6 +42,8 @@ STANDARD_SCENARIOS = (
     Scenario.ACCIDENT,
 )
 SURRENDER_SCENARIOS = {Scenario.RETURN, Scenario.TRANSFER}
+DASHBOARD_SCENARIOS = SURRENDER_SCENARIOS | {Scenario.ISSUE}
+KIT_SCENARIOS = SURRENDER_SCENARIOS | {Scenario.ISSUE}
 TIRE_REQUIRED_SCENARIOS: set[Scenario] = {Scenario.TIRES}
 
 DTP_LABELS = {
@@ -70,3 +72,26 @@ TIRE_TYPES = {
 }
 
 PROBLEM_SCORE_THRESHOLD = 4
+
+KIT_ITEMS = (
+    ("jack", "Домкрат"),
+    ("wrench", "Ключ"),
+    ("spare", "Запаска"),
+)
+KIT_ITEM_TITLES = dict(KIT_ITEMS)
+
+LAMP_ITEMS = (
+    ("low", "Ближний"),
+    ("high", "Дальний"),
+    ("side", "Габариты"),
+    ("turn", "Поворотник"),
+    ("stop", "Стоп-сигнал"),
+    ("other", "Другое"),
+)
+LAMP_ITEM_TITLES = dict(LAMP_ITEMS)
+
+ROOF_LIGHT_ORANGE = "orange"
+ROOF_LIGHT_REPLACING = "replacing"
+ROOF_LIGHT_VALUES = {ROOF_LIGHT_ORANGE, ROOF_LIGHT_REPLACING}
+
+TECH_SCORE_PROMPT_SURRENDER = "Техническое состояние (учтите жалобы водителя)"

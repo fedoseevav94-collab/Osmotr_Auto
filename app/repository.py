@@ -6,7 +6,7 @@ from sqlalchemy import Select, and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.constants import PROBLEM_SCORE_THRESHOLD, PhotoType, SessionStatus
+from app.constants import PROBLEM_SCORE_THRESHOLD, PhotoType, Scenario, SessionStatus
 from app.models import (
     BotUser,
     DamageControlCase,
@@ -161,6 +161,39 @@ class InspectionRepository:
             conditions.append(InspectionSession.id != exclude_inspection_id)
         query = select(InspectionSession.id).where(*conditions).limit(1)
         return (await self.session.scalars(query)).first() is not None
+
+    async def last_completed_for_plate(
+        self,
+        plate_normalized: str | None,
+        scenarios: set[str],
+        exclude_inspection_id: int | None = None,
+    ) -> InspectionSession | None:
+        if not plate_normalized:
+            return None
+        conditions = [
+            InspectionSession.plate_normalized == plate_normalized,
+            InspectionSession.status == SessionStatus.COMPLETED.value,
+            InspectionSession.scenario.in_(scenarios),
+            InspectionSession.completed_at.is_not(None),
+        ]
+        if exclude_inspection_id is not None:
+            conditions.append(InspectionSession.id != exclude_inspection_id)
+        query = (
+            select(InspectionSession)
+            .where(*conditions)
+            .order_by(desc(InspectionSession.completed_at), desc(InspectionSession.id))
+            .limit(1)
+        )
+        return (await self.session.scalars(query)).first()
+
+    async def first_checklist_issue_at(self) -> datetime | None:
+        """Когда прошла первая выдача по новому чек-листу (с отметкой шашки)."""
+        query = select(func.min(InspectionSession.completed_at)).where(
+            InspectionSession.scenario == Scenario.ISSUE.value,
+            InspectionSession.status == SessionStatus.COMPLETED.value,
+            InspectionSession.roof_light.is_not(None),
+        )
+        return await self.session.scalar(query)
 
     async def get_known_plate(self, plate_normalized: str) -> KnownVehiclePlate | None:
         query = select(KnownVehiclePlate).where(KnownVehiclePlate.plate_normalized == plate_normalized)

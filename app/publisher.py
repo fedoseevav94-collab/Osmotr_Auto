@@ -7,6 +7,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InputMediaPhoto, Message
 
+from app.checklist import kit_line, lamps_line, roof_light_line
 from app.constants import DTP_LABELS, PhotoType, SCENARIO_MARKERS, SCORE_FIELDS, TIRE_TYPES, Scenario
 from app.keyboards import plate_correction_keyboard
 from app.models import InspectionSession
@@ -52,12 +53,17 @@ def build_summary(inspection: InspectionSession) -> str:
     if score_lines:
         lines += ["", "Оценки:", *score_lines]
 
-    if scenario in {Scenario.RETURN, Scenario.TRANSFER}:
-        lines += ["", "Замечания водителя:"]
-        if inspection.driver_has_remarks:
-            lines.append(inspection.driver_remarks_comment or "")
-        else:
-            lines[-1] = "Замечания водителя: нет"
+    checklist = [line for line in (lamps_line(inspection), kit_line(inspection), roof_light_line(inspection)) if line]
+    if checklist:
+        lines += ["", *checklist]
+    if inspection.kit_mismatch:
+        lines += ["", f"❗ Недокомплект: {inspection.kit_mismatch}"]
+    if inspection.issue_not_in_bot:
+        lines += ["", "⚠️ Выдача этой машины не проводилась в боте"]
+
+    # Отдельного вопроса про замечания водителя больше нет; показываем только старые ответы.
+    if scenario in {Scenario.RETURN, Scenario.TRANSFER} and inspection.driver_has_remarks:
+        lines += ["", "Замечания водителя:", inspection.driver_remarks_comment or ""]
 
     if inspection.tire_type or inspection.tire_score is not None:
         lines += [

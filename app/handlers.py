@@ -1,19 +1,34 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 from datetime import datetime, timedelta
 from html import escape
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.config import Settings
+from app.checklist import (
+    issue_missing_in_bot,
+    kit_is_filled,
+    kit_issue_for_comparison,
+    kit_mismatch_text,
+    lamps_issues_text,
+)
 from app.constants import (
     ALWAYS_SCORE_SCENARIO_FIELDS,
+    DASHBOARD_SCENARIOS,
+    KIT_ITEMS,
+    KIT_SCENARIOS,
+    ROOF_LIGHT_REPLACING,
+    ROOF_LIGHT_VALUES,
+    TECH_SCORE_PROMPT_SURRENDER,
     MONTHLY_SCORE_FIELDS,
     PhotoType,
     SCORE_FIELD_TITLES,
@@ -21,6 +36,7 @@ from app.constants import (
     SCORE_REFRESH_DAYS,
     STANDARD_SCENARIOS,
     SURRENDER_SCENARIOS,
+    TIRE_REQUIRED_SCENARIOS,
     TIRE_TYPES,
     Scenario,
 )
@@ -48,6 +64,11 @@ from app.keyboards import (
     charge_period_keyboard,
     export_period_keyboard,
     inspection_period_keyboard,
+    kit_question_keyboard,
+    kit_select_keyboard,
+    lamps_question_keyboard,
+    lamps_select_keyboard,
+    roof_light_keyboard,
     plate_choices_keyboard,
     plate_correction_keyboard,
     problem_period_keyboard,
@@ -249,6 +270,26 @@ async def _render_current_step(message: Message, state: FSMContext, state_value:
             reply_markup=reply_markup,
             parse_mode="HTML",
         )
+    elif state_value == InspectionFlow.lamps_question.state:
+        await message.answer(_accent(LAMPS_PROMPT), reply_markup=lamps_question_keyboard(), parse_mode="HTML")
+    elif state_value == InspectionFlow.lamps_select.state:
+        await message.answer(
+            _accent(LAMPS_SELECT_PROMPT),
+            reply_markup=lamps_select_keyboard(list(data.get("lamps_selected", []))),
+            parse_mode="HTML",
+        )
+    elif state_value == InspectionFlow.lamps_other.state:
+        await message.answer(_accent(LAMPS_OTHER_PROMPT), reply_markup=reply_markup, parse_mode="HTML")
+    elif state_value == InspectionFlow.kit_question.state:
+        await message.answer(_accent(KIT_PROMPT), reply_markup=kit_question_keyboard(), parse_mode="HTML")
+    elif state_value == InspectionFlow.kit_select.state:
+        await message.answer(
+            _accent(KIT_SELECT_PROMPT),
+            reply_markup=kit_select_keyboard(list(data.get("kit_selected", []))),
+            parse_mode="HTML",
+        )
+    elif state_value == InspectionFlow.roof_light.state:
+        await message.answer(_accent(ROOF_LIGHT_PROMPT), reply_markup=roof_light_keyboard(), parse_mode="HTML")
     elif state_value == InspectionFlow.tire_type.state:
         await message.answer(_accent("🛞 Какая резина стоит на авто?"), reply_markup=tire_type_keyboard(), parse_mode="HTML")
     elif state_value == InspectionFlow.tire_photo.state:
@@ -280,14 +321,18 @@ def _draft_next_step(inspection):
         return InspectionFlow.plate_digits, "Введите 3 цифры или полный госномер.", {}, None
     if not has_photo(inspection, PhotoType.PLATE):
         return InspectionFlow.plate_photo, "Отправьте фото госномера.", {}, None
-    if scenario in SURRENDER_SCENARIOS and not has_photo(inspection, PhotoType.DASHBOARD):
-        return InspectionFlow.dashboard_photo, "Отправьте фото приборной панели с уровнем топлива.", {}, None
+    if scenario in DASHBOARD_SCENARIOS and not has_photo(inspection, PhotoType.DASHBOARD):
+        return InspectionFlow.dashboard_photo, dashboard_prompt(scenario), {}, None
     if inspection.has_damage is None:
         return InspectionFlow.damage_question, "Есть повреждения?", {}, yes_no_keyboard("damage")
     if inspection.has_damage and not has_photo(inspection, PhotoType.DAMAGE):
         return InspectionFlow.damage_photos, "Отправьте фото повреждений.", {}, damage_photos_keyboard()
     if inspection.has_damage and not inspection.damage_description:
         return InspectionFlow.damage_description, "Опишите повреждения.", {}, None
+    if scenario == Scenario.ISSUE and inspection.lamps_ok is None:
+        return InspectionFlow.lamps_question, LAMPS_PROMPT, {}, lamps_question_keyboard()
+    if scenario in KIT_SCENARIOS and not kit_is_filled(inspection):
+        return InspectionFlow.kit_question, KIT_PROMPT, {}, kit_question_keyboard()
     for prefix in ALWAYS_SCORE_SCENARIO_FIELDS.get(scenario, ()):
         title = SCORE_FIELD_TITLES[prefix]
         if getattr(inspection, f"{prefix}_score") is None:
@@ -307,19 +352,8 @@ def _draft_next_step(inspection):
                 {"comment_prefix": prefix, "score_index": index},
                 None,
             )
-    if scenario in SURRENDER_SCENARIOS and inspection.driver_has_remarks is None:
-        return (
-            InspectionFlow.driver_remarks,
-            "Есть ли замечания по авто у водителя?",
-            {},
-            driver_remarks_keyboard(),
-        )
-    if (
-        scenario in SURRENDER_SCENARIOS
-        and inspection.driver_has_remarks
-        and not inspection.driver_remarks_comment
-    ):
-        return InspectionFlow.driver_remarks_comment, "Опишите замечания водителя по авто.", {}, None
+    if scenario == Scenario.ISSUE and inspection.roof_light is None:
+        return InspectionFlow.roof_light, ROOF_LIGHT_PROMPT, {}, roof_light_keyboard()
     if scenario in TIRE_REQUIRED_SCENARIOS and inspection.tire_type is None:
         return InspectionFlow.tire_type, "Какая резина стоит на авто?", {}, tire_type_keyboard()
     if inspection.tire_type and not has_photo(inspection, PhotoType.TIRE):
@@ -910,6 +944,14 @@ async def save_plate(
             if active_campaign and not active_campaign.applies_to_all:
                 await repo.add_tire_campaign_plate(active_campaign, plate_norm, plate_norm)
         await repo.log_action(inspection, "PLATE", user_id, username, plate_norm)
+        last_return_text = ""
+        if inspection.scenario == Scenario.ISSUE.value:
+            last_return = await repo.last_completed_for_plate(
+                plate_norm,
+                {Scenario.RETURN.value, Scenario.TRANSFER.value},
+                exclude_inspection_id=inspection.id,
+            )
+            last_return_text = last_return_info(last_return)
 
     if hint is None:
         hint_text = "\nНомер не найден в текущей базе, но я принял его как новый."
@@ -920,8 +962,20 @@ async def save_plate(
 
     if new_plate_requires_tire:
         await state.update_data(tire_required_for_new_plate=True)
+    if last_return_text:
+        hint_text += "\n\n" + last_return_text
     await message.answer(_accent(f"✅ Номер выбран: {display_plate(plate_norm)}") + escape(hint_text), parse_mode="HTML")
     return True
+
+
+def last_return_info(last_return) -> str:
+    if last_return is None or last_return.tech_score is None:
+        return ""
+    when = last_return.completed_at.strftime("%d.%m") if last_return.completed_at else "-"
+    text = f"ℹ️ Последняя сдача {when}: техника {last_return.tech_score}/5"
+    if last_return.tech_comment:
+        text += f" — «{last_return.tech_comment}»"
+    return text
 
 
 async def continue_after_plate_photo(message: Message, state: FSMContext) -> None:
@@ -930,16 +984,19 @@ async def continue_after_plate_photo(message: Message, state: FSMContext) -> Non
         repo = InspectionRepository(session)
         inspection = await repo.get(data["inspection_id"])
         scenario = Scenario(inspection.scenario)
-    if scenario in SURRENDER_SCENARIOS:
+    if scenario in DASHBOARD_SCENARIOS:
         await _set_state(state, InspectionFlow.dashboard_photo)
-        await message.answer(
-            _accent("⛽ Отправьте фото приборной панели с уровнем топлива."),
-            parse_mode="HTML",
-        )
+        await message.answer(_accent(dashboard_prompt(scenario)), parse_mode="HTML")
     elif scenario == Scenario.TIRES:
         await ask_tire_type(message, state)
     else:
         await ask_damage(message, state)
+
+
+def dashboard_prompt(scenario: Scenario | None) -> str:
+    if scenario == Scenario.ISSUE:
+        return "⛽ Отправьте фото приборной панели: уровень топлива и нет ли ошибок."
+    return "⛽ Отправьте фото приборной панели с уровнем топлива."
 
 
 @router.message(InspectionFlow.dashboard_photo, F.photo)
@@ -990,7 +1047,7 @@ async def damage_question(callback: CallbackQuery, state: FSMContext) -> None:
             parse_mode="HTML",
         )
     else:
-        await move_to_scores_or_finish(callback.message, state)
+        await after_damage(callback.message, state)
 
 
 @router.message(InspectionFlow.damage_photos, F.photo)
@@ -1041,7 +1098,205 @@ async def damage_description(message: Message, state: FSMContext) -> None:
         inspection = await repo.get(data["inspection_id"])
         inspection.damage_description = text
         await repo.log_action(inspection, "DAMAGE_DESCRIPTION", message.from_user.id, message.from_user.username)
-    await move_to_scores_or_finish(message, state)
+    await after_damage(message, state)
+
+
+LAMPS_PROMPT = "💡 Все лампочки горят?\n(ближний, дальний, габариты, поворотники, аварийка, стопы)"
+LAMPS_SELECT_PROMPT = "💡 Что не горит? Отметьте всё и нажмите «Готово»."
+LAMPS_OTHER_PROMPT = "💡 Напишите, что ещё не горит."
+KIT_PROMPT = "🧰 Домкрат, баллонный ключ и запаска на месте?"
+KIT_SELECT_PROMPT = "🧰 Чего нет? Отметьте и нажмите «Готово»."
+ROOF_LIGHT_PROMPT = (
+    "🚕 Шашка на крыше должна быть ОРАНЖЕВАЯ.\n"
+    "Если за цвет шашки или её отсутствие придёт штраф, он будет в вашей ответственности."
+)
+ROOF_LIGHT_REPLACING_TEXT = (
+    "🔄 Записал: шашку меняете на оранжевую. Ответственность за штраф по этой выдаче — на вас."
+)
+
+
+async def after_damage(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    async with session_scope(_sessionmaker()) as session:
+        repo = InspectionRepository(session)
+        inspection = await repo.get(data["inspection_id"])
+        scenario = Scenario(inspection.scenario)
+        need_lamps = scenario == Scenario.ISSUE and inspection.lamps_ok is None
+        need_kit = scenario in KIT_SCENARIOS and not kit_is_filled(inspection)
+    if need_lamps:
+        await ask_lamps(message, state)
+    elif need_kit:
+        await ask_kit(message, state)
+    else:
+        await move_to_scores_or_finish(message, state)
+
+
+async def ask_lamps(message: Message, state: FSMContext) -> None:
+    await _set_state(state, InspectionFlow.lamps_question)
+    await message.answer(_accent(LAMPS_PROMPT), reply_markup=lamps_question_keyboard(), parse_mode="HTML")
+
+
+async def _save_lamps(state: FSMContext, ok: bool, issues: str | None, user_id: int, username: str | None) -> None:
+    data = await state.get_data()
+    async with session_scope(_sessionmaker()) as session:
+        repo = InspectionRepository(session)
+        inspection = await repo.get(data["inspection_id"])
+        inspection.lamps_ok = ok
+        inspection.lamps_issues = issues
+        await repo.log_action(inspection, "LAMPS", user_id, username, "ok" if ok else issues)
+
+
+async def _after_lamps(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    async with session_scope(_sessionmaker()) as session:
+        repo = InspectionRepository(session)
+        inspection = await repo.get(data["inspection_id"])
+        need_kit = not kit_is_filled(inspection)
+    if need_kit:
+        await ask_kit(message, state)
+    else:
+        await move_to_scores_or_finish(message, state)
+
+
+@router.callback_query(InspectionFlow.lamps_question, F.data.startswith("lamps:"))
+async def lamps_question(callback: CallbackQuery, state: FSMContext) -> None:
+    await _remember_callback_actor(callback, state)
+    await callback.answer()
+    if callback.data.endswith(":yes"):
+        await _save_lamps(state, True, None, callback.from_user.id, callback.from_user.username)
+        await _after_lamps(callback.message, state)
+        return
+    await _set_state(state, InspectionFlow.lamps_select)
+    await state.update_data(lamps_selected=[])
+    await callback.message.answer(
+        _accent(LAMPS_SELECT_PROMPT), reply_markup=lamps_select_keyboard([]), parse_mode="HTML"
+    )
+
+
+@router.callback_query(InspectionFlow.lamps_select, F.data.startswith("lamps_toggle:"))
+async def lamps_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    code = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    selected = toggle_code(list(data.get("lamps_selected", [])), code)
+    await state.update_data(lamps_selected=selected)
+    await callback.answer()
+    with contextlib.suppress(TelegramBadRequest):
+        await callback.message.edit_reply_markup(reply_markup=lamps_select_keyboard(selected))
+
+
+@router.callback_query(InspectionFlow.lamps_select, F.data == "lamps_done")
+async def lamps_done(callback: CallbackQuery, state: FSMContext) -> None:
+    await _remember_callback_actor(callback, state)
+    data = await state.get_data()
+    selected = list(data.get("lamps_selected", []))
+    if not selected:
+        await callback.answer("Отметьте, что не горит.", show_alert=True)
+        return
+    await callback.answer()
+    if "other" in selected:
+        await _set_state(state, InspectionFlow.lamps_other)
+        await callback.message.answer(_accent(LAMPS_OTHER_PROMPT), parse_mode="HTML")
+        return
+    await _save_lamps(
+        state, False, lamps_issues_text(selected), callback.from_user.id, callback.from_user.username
+    )
+    await _after_lamps(callback.message, state)
+
+
+@router.message(InspectionFlow.lamps_other, F.text)
+async def lamps_other(message: Message, state: FSMContext) -> None:
+    if await _handle_control_text(message, state):
+        return
+    text = message.text.strip()
+    if not text:
+        await message.answer(_accent(LAMPS_OTHER_PROMPT), parse_mode="HTML")
+        return
+    data = await state.get_data()
+    issues = lamps_issues_text(list(data.get("lamps_selected", [])), text)
+    await _save_lamps(state, False, issues, message.from_user.id, message.from_user.username)
+    await _after_lamps(message, state)
+
+
+async def ask_kit(message: Message, state: FSMContext) -> None:
+    await _set_state(state, InspectionFlow.kit_question)
+    await message.answer(_accent(KIT_PROMPT), reply_markup=kit_question_keyboard(), parse_mode="HTML")
+
+
+async def _save_kit(state: FSMContext, missing: list[str], user_id: int, username: str | None) -> None:
+    data = await state.get_data()
+    async with session_scope(_sessionmaker()) as session:
+        repo = InspectionRepository(session)
+        inspection = await repo.get(data["inspection_id"])
+        for code, _ in KIT_ITEMS:
+            setattr(inspection, f"kit_{code}", code not in missing)
+        await repo.log_action(inspection, "KIT", user_id, username, ",".join(missing) or "ok")
+
+
+@router.callback_query(InspectionFlow.kit_question, F.data.startswith("kit:"))
+async def kit_question(callback: CallbackQuery, state: FSMContext) -> None:
+    await _remember_callback_actor(callback, state)
+    await callback.answer()
+    if callback.data.endswith(":yes"):
+        await _save_kit(state, [], callback.from_user.id, callback.from_user.username)
+        await move_to_scores_or_finish(callback.message, state)
+        return
+    await _set_state(state, InspectionFlow.kit_select)
+    await state.update_data(kit_selected=[])
+    await callback.message.answer(_accent(KIT_SELECT_PROMPT), reply_markup=kit_select_keyboard([]), parse_mode="HTML")
+
+
+@router.callback_query(InspectionFlow.kit_select, F.data.startswith("kit_toggle:"))
+async def kit_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    code = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    selected = toggle_code(list(data.get("kit_selected", [])), code)
+    await state.update_data(kit_selected=selected)
+    await callback.answer()
+    with contextlib.suppress(TelegramBadRequest):
+        await callback.message.edit_reply_markup(reply_markup=kit_select_keyboard(selected))
+
+
+@router.callback_query(InspectionFlow.kit_select, F.data == "kit_done")
+async def kit_done(callback: CallbackQuery, state: FSMContext) -> None:
+    await _remember_callback_actor(callback, state)
+    data = await state.get_data()
+    selected = list(data.get("kit_selected", []))
+    if not selected:
+        await callback.answer("Отметьте, чего нет.", show_alert=True)
+        return
+    await callback.answer()
+    await _save_kit(state, selected, callback.from_user.id, callback.from_user.username)
+    await move_to_scores_or_finish(callback.message, state)
+
+
+def toggle_code(selected: list[str], code: str) -> list[str]:
+    if code in selected:
+        return [item for item in selected if item != code]
+    return [*selected, code]
+
+
+async def ask_roof_light(message: Message, state: FSMContext) -> None:
+    await _set_state(state, InspectionFlow.roof_light)
+    await message.answer(_accent(ROOF_LIGHT_PROMPT), reply_markup=roof_light_keyboard(), parse_mode="HTML")
+
+
+@router.callback_query(InspectionFlow.roof_light, F.data.startswith("roof:"))
+async def roof_light(callback: CallbackQuery, state: FSMContext) -> None:
+    await _remember_callback_actor(callback, state)
+    value = callback.data.split(":", 1)[1]
+    if value not in ROOF_LIGHT_VALUES:
+        await callback.answer()
+        return
+    data = await state.get_data()
+    async with session_scope(_sessionmaker()) as session:
+        repo = InspectionRepository(session)
+        inspection = await repo.get(data["inspection_id"])
+        inspection.roof_light = value
+        await repo.log_action(inspection, "ROOF_LIGHT", callback.from_user.id, callback.from_user.username, value)
+    await callback.answer()
+    if value == ROOF_LIGHT_REPLACING:
+        await callback.message.answer(_accent(ROOF_LIGHT_REPLACING_TEXT), parse_mode="HTML")
+    await maybe_ask_tire_or_finish(callback.message, state)
 
 
 async def move_to_scores_or_finish(message: Message, state: FSMContext) -> None:
@@ -1050,13 +1305,15 @@ async def move_to_scores_or_finish(message: Message, state: FSMContext) -> None:
         repo = InspectionRepository(session)
         inspection = await repo.get(data["inspection_id"])
         score_fields = await required_score_fields(repo, inspection)
+        score_scenario = inspection.scenario
 
+    await state.update_data(score_scenario=score_scenario)
     if score_fields:
         await state.update_data(score_index=0)
         await state.update_data(score_fields=score_fields)
         await ask_score(message, state)
     else:
-        await maybe_ask_tire_or_finish(message, state)
+        await maybe_ask_driver_remarks_or_continue(message, state)
 
 
 async def required_score_fields(repo: InspectionRepository, inspection) -> list[str]:
@@ -1082,6 +1339,8 @@ async def ask_score(message: Message, state: FSMContext) -> None:
     index = data.get("score_index", 0)
     prefix = fields[index]
     title = SCORE_FIELD_TITLES[prefix]
+    if prefix == "tech" and data.get("score_scenario") in {s.value for s in SURRENDER_SCENARIOS}:
+        title = TECH_SCORE_PROMPT_SURRENDER
     await _set_state(state, InspectionFlow.score)
     await message.answer(_accent(f"⭐ Оценка: {title}"), reply_markup=score_keyboard(prefix), parse_mode="HTML")
 
@@ -1150,14 +1409,10 @@ async def maybe_ask_driver_remarks_or_continue(message: Message, state: FSMConte
         repo = InspectionRepository(session)
         inspection = await repo.get(data["inspection_id"])
         scenario = Scenario(inspection.scenario)
-        should_ask = scenario in SURRENDER_SCENARIOS and inspection.driver_has_remarks is None
-    if should_ask:
-        await _set_state(state, InspectionFlow.driver_remarks)
-        await message.answer(
-            _accent("💬 Есть ли замечания по авто у водителя?"),
-            reply_markup=driver_remarks_keyboard(),
-            parse_mode="HTML",
-        )
+        # Отдельного вопроса «Замечания водителя» больше нет: жалобы идут в оценку техники.
+        need_roof_light = scenario == Scenario.ISSUE and inspection.roof_light is None
+    if need_roof_light:
+        await ask_roof_light(message, state)
     else:
         await maybe_ask_tire_or_finish(message, state)
 
@@ -1231,14 +1486,11 @@ def _should_ask_tire(
     already_checked: bool,
     tire_required_for_new_plate: bool,
 ) -> bool:
+    # already_checked и tire_required_for_new_plate больше не влияют: в обычных осмотрах
+    # резину спрашиваем только когда руководитель запустил кампанию проверки.
     if tire_score is not None:
         return False
-    return bool(
-        scenario == Scenario.TIRES
-        or campaign_applies
-        or tire_required_for_new_plate
-        or (scenario in STANDARD_SCENARIOS and not already_checked)
-    )
+    return bool(scenario == Scenario.TIRES or campaign_applies)
 
 
 async def maybe_ask_tire_or_finish(message: Message, state: FSMContext) -> None:
@@ -1364,6 +1616,9 @@ async def finish_inspection(message: Message, state: FSMContext) -> None:
         if errors:
             await message.answer("⛔ <b>Осмотр нельзя завершить:</b>\n" + "\n".join(f"- {escape(error)}" for error in errors), parse_mode="HTML")
             return
+        scenario_value = inspection.scenario
+        if scenario_value in {item.value for item in SURRENDER_SCENARIOS}:
+            await apply_return_checks(repo, inspection)
         await repo.complete(inspection)
         finished_tire_campaign_id = await repo.mark_tire_campaign_done_for_inspection(inspection)
         await session.flush()
@@ -1375,11 +1630,61 @@ async def finish_inspection(message: Message, state: FSMContext) -> None:
         if finished_tire_campaign_id:
             await notify_tire_campaign_finished(message.bot, repo, finished_tire_campaign_id)
     await state.clear()
+    if scenario_value == Scenario.TRANSFER.value:
+        await message.answer(_accent("✅ Сдача по пересадке опубликована в ФП."), parse_mode="HTML")
+        await start_issue_after_transfer(message, state, int(actor_user_id), actor_username, actor_full_name)
+        return
     await message.answer(
         _accent("✅ Готово. Итог осмотра опубликован в ФП."),
         reply_markup=staff_idle_keyboard(),
         parse_mode="HTML",
     )
+
+
+async def apply_return_checks(repo: InspectionRepository, inspection) -> None:
+    """При сдаче: сравнить комплект с последней выдачей и отметить выдачу мимо бота."""
+    surrender_values = {item.value for item in SURRENDER_SCENARIOS}
+    previous_return = await repo.last_completed_for_plate(
+        inspection.plate_normalized, surrender_values, exclude_inspection_id=inspection.id
+    )
+    last_issue = await repo.last_completed_for_plate(
+        inspection.plate_normalized, {Scenario.ISSUE.value}, exclude_inspection_id=inspection.id
+    )
+    previous_return_at = previous_return.completed_at if previous_return else None
+    issue = kit_issue_for_comparison(last_issue, previous_return_at)
+    inspection.kit_mismatch = kit_mismatch_text(issue, inspection)
+    inspection.issue_not_in_bot = issue_missing_in_bot(
+        previous_return_at,
+        last_issue.completed_at if last_issue else None,
+        await repo.first_checklist_issue_at(),
+    ) or None
+
+
+async def start_issue_after_transfer(
+    message: Message,
+    state: FSMContext,
+    user_id: int,
+    username: str | None,
+    full_name: str | None,
+) -> None:
+    """После пересадки сразу проводим выдачу машины, на которую пересел водитель."""
+    async with session_scope(_sessionmaker()) as session:
+        repo = InspectionRepository(session)
+        inspection = await repo.create_session(user_id, username, full_name)
+        inspection.scenario = Scenario.ISSUE.value
+        await repo.log_action(inspection, "CREATE_AFTER_TRANSFER", user_id, username, Scenario.ISSUE.value)
+        inspection_id = inspection.id
+    await state.update_data(
+        inspection_id=inspection_id,
+        actor_user_id=user_id,
+        actor_username=username,
+        actor_full_name=full_name,
+    )
+    await message.answer(
+        _accent("🔁 Теперь выдача машины, на которую пересел водитель."),
+        parse_mode="HTML",
+    )
+    await ask_plate_digits(message, state)
 
 
 async def notify_tire_campaign_finished(bot: Bot, repo: InspectionRepository, campaign_id: int) -> None:

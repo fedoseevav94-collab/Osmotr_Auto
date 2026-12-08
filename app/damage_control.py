@@ -134,7 +134,8 @@ async def start_damage_control_for_inspection(
     inspection: InspectionSession,
     settings: Settings,
 ) -> DamageControlCase | None:
-    if not inspection.has_damage or not inspection.fp_chat_id or not inspection.fp_message_id:
+    kit_mismatch = getattr(inspection, "kit_mismatch", None)
+    if not (inspection.has_damage or kit_mismatch) or not inspection.fp_chat_id or not inspection.fp_message_id:
         return None
     if inspection.scenario == Scenario.ISSUE.value:
         return None
@@ -155,7 +156,7 @@ async def start_damage_control_for_inspection(
         plate_normalized=inspection.plate_normalized,
         fp_chat_id=inspection.fp_chat_id,
         fp_message_id=inspection.fp_message_id,
-        damage_description=inspection.damage_description,
+        damage_description=case_description(inspection),
         first_reminder_due_at=_first_due_at(now, delay, settings),
     )
     session.add(case)
@@ -934,6 +935,16 @@ def parse_manager_days_off(raw: str) -> dict[str, set[int]]:
         }
         result[username.strip().lstrip("@").lower()] = parsed_days
     return result
+
+
+def case_description(inspection: InspectionSession) -> str | None:
+    parts = []
+    if inspection.has_damage and inspection.damage_description:
+        parts.append(inspection.damage_description)
+    kit_mismatch = getattr(inspection, "kit_mismatch", None)
+    if kit_mismatch:
+        parts.append(f"Недокомплект: {kit_mismatch}")
+    return "\n".join(parts) or inspection.damage_description
 
 
 def _case_category(inspection: InspectionSession) -> str:
